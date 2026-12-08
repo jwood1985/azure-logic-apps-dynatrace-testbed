@@ -207,6 +207,36 @@ It is **deterministic**, so re-running reuses the same deployment instead of
 accumulating new ones, and the hash is taken over the *full* name so apps sharing
 a 40-character prefix still get distinct deployments.
 
+## Idempotency (already-instrumented apps)
+
+`out/state.tsv` only records what **this tool, on this machine** did. Apps
+instrumented earlier — by another run, another machine, or the portal — have no
+state entry. So before touching an app, each run asks the app itself
+(`{scm}/dynatrace/api/status` + its `DT_TENANT` setting):
+
+- **Agent installed and tenant matches** → `[skip] OneAgent ALREADY INSTALLED` —
+  no settings write, **no restart**, recorded as `already_installed`.
+- **Agent installed but a different tenant** → *not* skipped; re-instrumented to
+  rebind to the configured tenant.
+- `--force` ignores the pre-check; `--no-precheck` disables it (slightly fewer
+  API calls per app).
+
+This makes re-runs safe against reality, not just against local bookkeeping.
+
+## Diagnosing deployment failures
+
+ARM reports a generic *"At least one resource deployment operation failed"*. On
+failure the tool automatically reads the deployment **operations** and prints the
+real cause (and stores it in `state.tsv`), e.g.
+`Access to the path C:\home\SiteExtensions\Dynatrace is denied
+(UnauthorizedAccessException)`.
+
+Known-transient causes (`UnauthorizedAccessException`, path-denied, `Conflict`,
+`TooManyRequests`, `GatewayTimeout`) trigger **one automatic retry** after a
+restart + 45s wait. These usually mean **Kudu/SCM file-lock contention between
+apps sharing an App Service Plan** — if they persist, run that plan's apps with
+`--parallel 1`.
+
 ## Parallelism
 
 ```bash

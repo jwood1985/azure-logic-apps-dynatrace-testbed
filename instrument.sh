@@ -58,7 +58,7 @@ STATE="$OUT/state.tsv"            # persistent, append-only (last line per app w
 
 # ---- args -------------------------------------------------------------------
 MODE="" ; NAME="" ; RG="" ; SUB="${AZ_SUBSCRIPTION:-}" ; DRY=0 ; DRIVE=0 ; FORCE=0 ; RETRY_FAILED=0
-PARALLEL="${PARALLEL:-1}"
+PARALLEL="${PARALLEL:-1}" ; PRECHECK="${PRECHECK:-1}"
 APP_NAME_FILTER="${APP_NAME_FILTER:-}" ; RG_FILTER="${RG_FILTER:-}"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -72,6 +72,7 @@ while [ $# -gt 0 ]; do
     --retry-failed) RETRY_FAILED=1 ;;
     --parallel)     PARALLEL="${2:-1}"; shift ;;
     --subscription-wide|--sub-wide) MODE="sub" ;;
+    --no-precheck)  PRECHECK=0 ;;
     -h|--help)      grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -152,6 +153,53 @@ fi
 
 # ---- persistent state (append-only; last line per app wins) -----------------
 touch "$STATE"
+# ARM's top-level failure is generic ("At least one resource deployment
+# operation failed"). The actionable message lives in the deployment operations.
+deployment_cause(){ # rg depname sub
+  local _rg="$1" _dep="$2" _sub="$3" _a=() _f
+  [ -n "$_sub" ] && _a=(--subscription "$_sub")
+  _f=$(mktemp "$OUT/.depops.XXXXXX.json" 2>/dev/null) || return
+  if ! az deployment operation group list "${_a[@]}" -g "$_rg" --name "$_dep" -o json >"$_f" 2>/dev/null; then
+    rm -f "$_f"; return
+  fi
+  # NOTE: quoted heredoc — never embed this in a double-quoted shell string,
+  # the shell mangles it and the parser silently returns nothing.
+  python3 - "$_f" <<'PY'
+import sys, json
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit()
+msgs = []
+def walk(o, depth=0):
+    if depth > 12:
+        return
+    if isinstance(o, dict):
+        m = o.get("message")
+        if isinstance(m, str) and m.strip():
+            msgs.append(m.strip())
+        for v in o.values():
+            walk(v, depth + 1)
+    elif isinstance(o, list):
+        for v in o:
+            walk(v, depth + 1)
+    elif isinstance(o, str):
+        t = o.strip()
+        if t.startswith("{"):
+            try:
+                walk(json.loads(t), depth + 1)
+            except Exception:
+                pass
+walk(d)
+seen = []
+for m in msgs:
+    if m not in seen:
+        seen.append(m)
+print(" | ".join(seen)[:400])
+PY
+  rm -f "$_f"
+}
+
 short_hash(){ python3 -c "import hashlib,sys;print(hashlib.md5(sys.argv[1].encode()).hexdigest()[:8])" "$1"; }
 state_status(){ awk -F'\t' -v n="$1" '$1==n{s=$4} END{print s}' "$STATE" 2>/dev/null; }
 # Appends are serialized with flock so parallel workers can't interleave a line.
@@ -329,6 +377,39 @@ instrument_one(){
   if [ "$reserved" = "true" ]; then
     echo "   !! Linux Logic App — no Kudu/site extensions. skipping"; state_set "$name" "$rg" "$sub" "skip_linux" ""; return; fi
 
+  # ---- live idempotency pre-check -------------------------------------------
+  # out/state.tsv only records what THIS tool did on THIS machine. Apps already
+  # instrumented (earlier run, another machine, the portal) would otherwise be
+  # re-instrumented and needlessly RESTARTED. Ask the app itself instead.
+  if [ "$FORCE" -eq 0 ] && [ "$PRECHECK" -eq 1 ]; then
+    local pc_tenant pc_host pc_scm pc_tok pc_code pc_state pc_inst pc_ver
+    pc_tenant=$(az webapp config appsettings list "${sub_args[@]}" -g "$rg" -n "$name" \
+                 --query "[?name=='DT_TENANT'].value | [0]" -o tsv 2>/dev/null || true)
+    pc_host=$(az webapp show "${sub_args[@]}" -g "$rg" -n "$name" --query defaultHostName -o tsv 2>/dev/null)
+    pc_scm="https://${pc_host/.azurewebsites.net/.scm.azurewebsites.net}"
+    pc_tok=$(az account get-access-token "${sub_args[@]}" --resource "https://management.azure.com" --query accessToken -o tsv 2>/dev/null | tr -d '\r')
+    pc_code=$(curl -s -o "$OUT/$name.precheck.json" -w '%{http_code}' --max-time 20 \
+               -H "Authorization: Bearer $pc_tok" "$pc_scm/dynatrace/api/status" 2>/dev/null || echo 000)
+    if [ "$pc_code" = "200" ]; then
+      read -r pc_state pc_inst pc_ver < <(python3 -c "
+import json
+try:
+    d=json.load(open('$OUT/$name.precheck.json'))
+    print(d.get('state','?'), d.get('isAgentInstalled',False), d.get('version','?'))
+except Exception: print('? False ?')" 2>/dev/null)
+      if [ "$pc_state" = "Installed" ] && [ "$pc_inst" = "True" ]; then
+        if [ -n "$DT_TENANT" ] && [ "$pc_tenant" != "$DT_TENANT" ]; then
+          echo "   [!] OneAgent already installed (v$pc_ver) but DT_TENANT='${pc_tenant:-<unset>}' != configured '$DT_TENANT'"
+          echo "       -> re-instrumenting to rebind to the configured tenant"
+        else
+          echo "   [skip] OneAgent ALREADY INSTALLED (v$pc_ver, tenant ${pc_tenant:-<unset>}) — no changes, no restart"
+          state_set "$name" "$rg" "$sub" "already_installed" "agent $pc_ver"
+          return
+        fi
+      fi
+    fi
+  fi
+
   if [ "$DRY" -eq 1 ]; then
     echo "   [dry-run] would set DT_* app settings, ARM-deploy '$EXT_NAME', restart, verify"
     state_set "$name" "$rg" "$sub" "dry_run" ""; return; fi
@@ -349,12 +430,35 @@ instrument_one(){
   depname="dt-oneagent-${safe}-$(short_hash "$name")"
   echo "   [2/5] deploying site extension via ARM template"
   echo "        deployment name: $depname (${#depname} chars)"
-  if ! az deployment group create "${sub_args[@]}" \
-        --resource-group "$rg" --name "$depname" \
-        --template-file "$TEMPLATE" --parameters logicAppName="$name" \
-        --output json >"$OUT/$name.deployment.json" 2>"$OUT/$name.deployment.err"; then
-    echo "   !! deployment failed: $(tr '\n' ' ' <"$OUT/$name.deployment.err" | head -c 400)"
-    state_set "$name" "$rg" "$sub" "deployment_failed" ""; return; fi
+  local dep_try=1 dep_ok=0 dep_err dep_cause=""
+  while [ "$dep_try" -le 2 ]; do
+    if az deployment group create "${sub_args[@]}" \
+          --resource-group "$rg" --name "$depname" \
+          --template-file "$TEMPLATE" --parameters logicAppName="$name" \
+          --output json >"$OUT/$name.deployment.json" 2>"$OUT/$name.deployment.err"; then
+      dep_ok=1; break
+    fi
+    dep_err=$(tr '\n' ' ' <"$OUT/$name.deployment.err" | head -c 250)
+    dep_cause=$(deployment_cause "$rg" "$depname" "$sub")
+    echo "   !! deployment failed (attempt $dep_try): $dep_err"
+    if [ -n "$dep_cause" ]; then echo "      cause: $dep_cause"; else
+      echo "      cause: (no operation detail) inspect with:"
+      echo "        az deployment operation group list -g $rg --name $depname ${sub:+--subscription $sub} -o json"
+    fi
+    case "$dep_cause$dep_err" in
+      *UnauthorizedAccessException*|*"is denied"*|*Conflict*|*"another operation"*|*"in progress"*|*TooManyRequests*|*GatewayTimeout*)
+        if [ "$dep_try" -eq 1 ]; then
+          echo "      -> transient SCM/ARM contention (common when apps share an App Service Plan)."
+          echo "         restarting app, waiting 45s, retrying once..."
+          az webapp restart "${sub_args[@]}" -g "$rg" -n "$name" --output none 2>/dev/null || true
+          sleep 45
+        fi ;;
+      *) break ;;
+    esac
+    dep_try=$((dep_try+1))
+  done
+  if [ "$dep_ok" -ne 1 ]; then
+    state_set "$name" "$rg" "$sub" "deployment_failed" "$(printf '%s' "$dep_cause" | head -c 120)"; return; fi
   local prov
   prov=$(python3 -c "import json;print(json.load(open('$OUT/$name.deployment.json'))['properties']['provisioningState'])" 2>/dev/null || echo "?")
   echo "        deployment provisioningState=$prov"
