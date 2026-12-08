@@ -245,11 +245,18 @@ real cause (and stores it in `state.tsv`), e.g.
 `Access to the path C:\home\SiteExtensions\Dynatrace is denied
 (UnauthorizedAccessException)`.
 
-Known-transient causes (`UnauthorizedAccessException`, path-denied, `Conflict`,
-`TooManyRequests`, `GatewayTimeout`) trigger **one automatic retry** after a
-restart + 45s wait. These usually mean **Kudu/SCM file-lock contention between
-apps sharing an App Service Plan** — if they persist, run that plan's apps with
-`--parallel 1`.
+Retries are automatic, up to `DEPLOY_MAX_TRIES` (default **3**) with 30s/60s
+backoff, and the handling depends on the class of failure:
+
+| Class | Examples | Handling |
+|---|---|---|
+| **SCM file-lock contention** | `UnauthorizedAccessException`, path denied, `Conflict`, "another operation in progress" | **restart** the app, wait, retry |
+| **Transient Azure service error** | `InternalServerError`, `ServiceUnavailable`, `BadGateway`, `GatewayTimeout`, `TooManyRequests`, "try again later" | wait and retry — **no restart** (a restart neither helps nor is free) |
+| Anything else | template/permission/validation errors | fail immediately, no pointless retry |
+
+Lock contention usually means apps **sharing an App Service Plan** — if it
+persists, run that plan's apps with `--parallel 1`. Persistent failures keep
+their cause in `state.tsv`, so `--retry-failed` can re-attempt just those later.
 
 ## Parallelism
 

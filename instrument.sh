@@ -450,8 +450,9 @@ except Exception: print('? False ?')" 2>/dev/null)
   depname="dt-oneagent-${safe}-$(short_hash "$name")"
   echo "   [2/5] deploying site extension via ARM template"
   echo "        deployment name: $depname (${#depname} chars)"
-  local dep_try=1 dep_ok=0 dep_err dep_cause=""
-  while [ "$dep_try" -le 2 ]; do
+  local dep_try=1 dep_ok=0 dep_err dep_cause="" dep_wait
+  local dep_max="${DEPLOY_MAX_TRIES:-3}"
+  while [ "$dep_try" -le "$dep_max" ]; do
     if az deployment group create "${sub_args[@]}" \
           --resource-group "$rg" --name "$depname" \
           --template-file "$TEMPLATE" --parameters logicAppName="$name" \
@@ -460,19 +461,27 @@ except Exception: print('? False ?')" 2>/dev/null)
     fi
     dep_err=$(tr '\n' ' ' <"$OUT/$name.deployment.err" | head -c 250)
     dep_cause=$(deployment_cause "$rg" "$depname" "$sub")
-    echo "   !! deployment failed (attempt $dep_try): $dep_err"
-    if [ -n "$dep_cause" ]; then echo "      cause: $dep_cause"; else
+    echo "   !! deployment failed (attempt $dep_try/$dep_max): $dep_err"
+    if [ -n "$dep_cause" ]; then
+      echo "      cause: $dep_cause"
+    else
       echo "      cause: (no operation detail) inspect with:"
       echo "        az deployment operation group list -g $rg --name $depname ${sub:+--subscription $sub} -o json"
     fi
+    [ "$dep_try" -ge "$dep_max" ] && break
+    dep_wait=$(( 30 * dep_try ))   # 30s, 60s, ...
     case "$dep_cause$dep_err" in
-      *UnauthorizedAccessException*|*"is denied"*|*Conflict*|*"another operation"*|*"in progress"*|*TooManyRequests*|*GatewayTimeout*)
-        if [ "$dep_try" -eq 1 ]; then
-          echo "      -> transient SCM/ARM contention (common when apps share an App Service Plan)."
-          echo "         restarting app, waiting 45s, retrying once..."
-          az webapp restart "${sub_args[@]}" -g "$rg" -n "$name" --output none 2>/dev/null || true
-          sleep 45
-        fi ;;
+      # Class 1: SCM/ARM file-lock contention — a restart clears the lock.
+      *UnauthorizedAccessException*|*"is denied"*|*Conflict*|*"another operation"*|*"in progress"*)
+        echo "      -> SCM file-lock contention (common when apps share an App Service Plan)."
+        echo "         restarting app, waiting ${dep_wait}s, retrying..."
+        az webapp restart "${sub_args[@]}" -g "$rg" -n "$name" --output none 2>/dev/null || true
+        sleep "$dep_wait" ;;
+      # Class 2: transient Azure service errors — Azure itself says retry.
+      # Do NOT restart; a restart neither helps nor is free.
+      *InternalServerError*|*ServiceUnavailable*|*BadGateway*|*GatewayTimeout*|*TooManyRequests*|*"try again later"*|*"Please try again"*|*"temporarily unavailable"*|*"500"*)
+        echo "      -> transient Azure service error; waiting ${dep_wait}s and retrying (no restart)..."
+        sleep "$dep_wait" ;;
       *) break ;;
     esac
     dep_try=$((dep_try+1))
