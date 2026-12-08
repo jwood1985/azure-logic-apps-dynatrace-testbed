@@ -390,7 +390,11 @@ instrument_one(){
     pc_tok=$(az account get-access-token "${sub_args[@]}" --resource "https://management.azure.com" --query accessToken -o tsv 2>/dev/null | tr -d '\r')
     pc_code=$(curl -s -o "$OUT/$name.precheck.json" -w '%{http_code}' --max-time 20 \
                -H "Authorization: Bearer $pc_tok" "$pc_scm/dynatrace/api/status" 2>/dev/null || echo 000)
+    pc_tenant_ok=0
+    { [ -z "$DT_TENANT" ] || [ "$pc_tenant" = "$DT_TENANT" ]; } && pc_tenant_ok=1
+
     if [ "$pc_code" = "200" ]; then
+      # Authoritative: the extension itself reports the agent state.
       read -r pc_state pc_inst pc_ver < <(python3 -c "
 import json
 try:
@@ -398,7 +402,7 @@ try:
     print(d.get('state','?'), d.get('isAgentInstalled',False), d.get('version','?'))
 except Exception: print('? False ?')" 2>/dev/null)
       if [ "$pc_state" = "Installed" ] && [ "$pc_inst" = "True" ]; then
-        if [ -n "$DT_TENANT" ] && [ "$pc_tenant" != "$DT_TENANT" ]; then
+        if [ "$pc_tenant_ok" -eq 0 ]; then
           echo "   [!] OneAgent already installed (v$pc_ver) but DT_TENANT='${pc_tenant:-<unset>}' != configured '$DT_TENANT'"
           echo "       -> re-instrumenting to rebind to the configured tenant"
         else
@@ -406,6 +410,22 @@ except Exception: print('? False ?')" 2>/dev/null)
           state_set "$name" "$rg" "$sub" "already_installed" "agent $pc_ver"
           return
         fi
+      fi
+    else
+      # SCM unreachable (403 network-blocked, 000 timeout/private endpoint, 401).
+      # Fall back to ARM, which needs no SCM access: if the extension RESOURCE
+      # exists and is Succeeded AND DT_TENANT already matches, this app was
+      # instrumented before. Skipping avoids a pointless restart; it is recorded
+      # distinctly because ARM cannot prove the agent BINARY finished installing.
+      local pc_sid pc_arm pc_arm_state
+      pc_sid=$(az account show "${sub_args[@]}" --query id -o tsv 2>/dev/null)
+      pc_arm=$(az rest --method GET --url "/subscriptions/${pc_sid}/resourceGroups/${rg}/providers/Microsoft.Web/sites/${name}/siteextensions/${EXT_NAME}?api-version=2023-01-01" 2>/dev/null || true)
+      pc_arm_state=$(printf '%s' "$pc_arm" | grep -oP '"provisioningState"\s*:\s*"\K[^"]+' | head -1 || true)
+      if [ "$pc_arm_state" = "Succeeded" ] && [ -n "$pc_tenant" ] && [ "$pc_tenant_ok" -eq 1 ]; then
+        echo "   [skip] extension present (ARM=Succeeded) + DT_TENANT='$pc_tenant' already set; SCM unreachable (HTTP $pc_code)"
+        echo "          -> treating as already instrumented (agent binary NOT verifiable without SCM). --force to redo."
+        state_set "$name" "$rg" "$sub" "already_installed_arm" "ARM=Succeeded,scm=$pc_code"
+        return
       fi
     fi
   fi
@@ -486,6 +506,7 @@ except Exception: print('? False ?')" 2>/dev/null)
   tok=$(az account get-access-token "${sub_args[@]}" --resource "https://management.azure.com" --query accessToken -o tsv 2>/dev/null | tr -d '\r')
   agent_state=""; agent_installed=""; agent_ver=""
   local tries="${AGENT_WAIT_TRIES:-40}" nap="${AGENT_WAIT_SLEEP:-15}" i
+  local unreachable=0 SCM_GIVEUP="${SCM_GIVEUP_AFTER:-4}"
   for i in $(seq 1 "$tries"); do
     kudu_code=$(curl -s -o "$OUT/$name.kudu.json" -w '%{http_code}' --max-time 25 \
                  -H "Authorization: Bearer $tok" "$scm/dynatrace/api/status" 2>/dev/null || echo 000)
@@ -500,11 +521,18 @@ except Exception: print('? False ?')" 2>/dev/null)
         echo "        agent INSTALLED (version $agent_ver) after $((i*nap))s"; break
       fi
       echo "        agent state=$agent_state installed=$agent_installed (${i}/${tries}, $((i*nap))s elapsed)"
-    elif [ "$kudu_code" = "403" ]; then
-      echo "        Kudu 403 (SCM network-blocked) — cannot confirm agent install; relying on ARM state"
+    elif [ "$kudu_code" = "403" ] || [ "$kudu_code" = "401" ]; then
+      echo "        Kudu HTTP $kudu_code (SCM blocked) — cannot confirm agent install; relying on ARM state"
       agent_state="kudu_blocked"; break
-    elif [ "$i" -eq 1 ]; then
-      echo "        Kudu HTTP $kudu_code (app may still be restarting) — retrying"
+    else
+      # Don't burn the full ~10 min timeout on an estate where SCM simply isn't
+      # reachable: a run of connection failures means blocked, not "warming up".
+      unreachable=$((unreachable+1))
+      if [ "$kudu_code" = "000" ] && [ "$unreachable" -ge "$SCM_GIVEUP" ]; then
+        echo "        SCM unreachable after $unreachable attempts (HTTP 000) — not waiting further; relying on ARM state"
+        agent_state="kudu_blocked"; break
+      fi
+      [ "$i" -eq 1 ] && echo "        Kudu HTTP $kudu_code (app may still be restarting) — retrying"
     fi
     sleep "$nap"
   done

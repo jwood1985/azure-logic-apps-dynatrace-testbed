@@ -166,7 +166,13 @@ endpoint (`{scm}/dynatrace/api/status`) and only records **`succeeded`** once
 | `succeeded_unverified` | Extension deployed, but Kudu/SCM is network-blocked (403) so the agent couldn't be confirmed |
 
 Tune the wait: `AGENT_WAIT_TRIES` (default 40) × `AGENT_WAIT_SLEEP` (default 15s)
-≈ 10 minutes.
+≈ 10 minutes. **This is why a run can look "stuck" on one app** — it is waiting
+for the agent, not hung. Lower `AGENT_WAIT_TRIES`, or use `--parallel` so the
+waits overlap.
+
+If SCM is unreachable the run no longer burns that whole window: a `403`/`401`
+stops immediately, and repeated connection failures (`000`) give up after
+`SCM_GIVEUP_AFTER` attempts (default 4) and fall back to the ARM state.
 
 ## Subscription-level deployment
 
@@ -220,6 +226,14 @@ state entry. So before touching an app, each run asks the app itself
   rebind to the configured tenant.
 - `--force` ignores the pre-check; `--no-precheck` disables it (slightly fewer
   API calls per app).
+
+**Without SCM access** (Kudu blocked by network policy / private endpoint), the
+pre-check falls back to **ARM only**, which needs no SCM: if the extension
+resource exists with `provisioningState=Succeeded` *and* `DT_TENANT` already
+matches, the app is treated as instrumented and skipped (recorded distinctly as
+`already_installed_arm`, since ARM cannot prove the agent *binary* finished
+installing). If the extension is absent, or the tenant differs, it is **not**
+skipped.
 
 This makes re-runs safe against reality, not just against local bookkeeping.
 
