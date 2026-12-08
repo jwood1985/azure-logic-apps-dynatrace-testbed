@@ -237,6 +237,20 @@ skipped.
 
 This makes re-runs safe against reality, not just against local bookkeeping.
 
+## Which version am I running?
+
+Every run prints a version line:
+
+```
+    script:     ./instrument.sh
+    version:    2026.12.08 (git fd81c12)
+```
+
+If it says **`(NOT a git clone)`** the script was copied out of the repo, so
+`git pull` will not update it — a common source of "I already applied that fix"
+confusion. Run `./instrument.sh` from the clone. When reporting a problem,
+include that `version:` line.
+
 ## Diagnosing deployment failures
 
 ARM reports a generic *"At least one resource deployment operation failed"*. On
