@@ -79,7 +79,10 @@ while [ $# -gt 0 ]; do
 done
 
 fail(){ echo "ERROR: $*" >&2; exit 1; }
-[ -n "$MODE" ] || fail "specify --all or --name <logicapp>"
+[ -n "$MODE" ] || fail "specify a selection:
+       --name <logicapp> [--rg <rg>]        one app
+       --all                                 every eligible app in out/targets.json
+       --subscription-wide --subscription X  every eligible app in subscription X"
 # ---- template ---------------------------------------------------------------
 # The site-extension template is tiny and never varies, so it is GENERATED here
 # rather than read from disk. That removes a whole class of failures (missing,
@@ -162,6 +165,7 @@ state_set(){ # name rg sub status detail
 # Instrument every eligible Logic App in a whole subscription in one command,
 # with no separate discover.sh step and no manifest. Paginated (az graph returns
 # only 100 rows by default) and honors APP_NAME_FILTER / RG_FILTER.
+MODE_WAS="$MODE"
 SUBWIDE_LIST="$OUT/.subwide.$$.lst"
 if [ "$MODE" = "sub" ]; then
   [ -n "$SUB" ] || fail "--subscription-wide requires --subscription <name|id> (or AZ_SUBSCRIPTION in config.env)"
@@ -216,18 +220,35 @@ PY
   [ ${#TARGETS[@]} -gt 0 ] || fail "no eligible Logic Apps in subscription '$SUB' after filters"
 elif [ "$MODE" = "all" ]; then
   [ -f "$OUT/targets.json" ] || fail "no manifest — run ./discover.sh first"
-  while IFS= read -r line; do TARGETS+=("$line"); done < <(python3 - "$OUT/targets.json" "$APP_NAME_FILTER" "$RG_FILTER" <<'PY'
+  # A manifest may span MANY subscriptions (discover.sh defaults to all visible).
+  # --subscription / SUBSCRIPTION_FILTER must therefore act as a FILTER over it,
+  # otherwise --all silently targets every subscription in the manifest.
+  SUB_ID_FILTER=""
+  for _s in $(printf '%s,%s' "${SUBSCRIPTION_FILTER:-}" "${SUB:-}" | tr ',' ' '); do
+    [ -z "$_s" ] && continue
+    _id=$(az account show --subscription "$_s" --query id -o tsv 2>/dev/null || true)
+    [ -z "$_id" ] && fail "cannot resolve subscription '$_s'. 'az account list -o table' shows what you can access."
+    SUB_ID_FILTER="${SUB_ID_FILTER:+$SUB_ID_FILTER,}$_id"
+  done
+  while IFS= read -r line; do TARGETS+=("$line"); done < <(python3 - "$OUT/targets.json" "$APP_NAME_FILTER" "$RG_FILTER" "$SUB_ID_FILTER" <<'PY'
 import json,sys,fnmatch
 rows=json.load(open(sys.argv[1]))
 glob=sys.argv[2].strip(); rgs=[x.strip() for x in sys.argv[3].split(',') if x.strip()]
+subs=[x.strip() for x in sys.argv[4].split(',') if x.strip()]
 for r in rows:
     if not r.get("eligible"): continue
     if glob and not fnmatch.fnmatch(r["name"], glob): continue
     if rgs and r["resourceGroup"] not in rgs: continue
+    if subs and r.get("subscriptionId") not in subs: continue
     print("%s|%s|%s" % (r["name"], r["resourceGroup"], r["subscriptionId"]))
 PY
 )
-  [ ${#TARGETS[@]} -gt 0 ] || fail "no eligible targets after filters (manifest/APP_NAME_FILTER/RG_FILTER)"
+  if [ ${#TARGETS[@]} -eq 0 ]; then
+    fail "no eligible targets after filters.
+       Manifest holds $(python3 -c "import json;print(len(json.load(open('$OUT/targets.json'))))" 2>/dev/null) app(s) across $(python3 -c "import json;print(len({r.get('subscriptionId') for r in json.load(open('$OUT/targets.json'))}))" 2>/dev/null) subscription(s).
+       Filters: subscription='${SUB_ID_FILTER:-<none>}' rg='${RG_FILTER:-<none>}' name='${APP_NAME_FILTER:-<none>}'
+       Re-run ./discover.sh if the manifest is stale."
+  fi
 else
   [ -n "$NAME" ] || fail "--name requires a value"
   if [ -z "$RG" ] && [ -f "$OUT/targets.json" ]; then
@@ -251,10 +272,19 @@ if [ "$PARALLEL" -gt 1 ]; then
   echo "          file locks during install. Use --parallel 1 if you see failures."
 fi
 echo "    script:     ${BASH_SOURCE[0]}"
-if [ -n "$SUB" ]; then
-  echo "    subscription: $SUB (explicit)"
+# Report the subscriptions the TARGETS actually live in — not just what was
+# asked for — so a stale/multi-subscription manifest can never pass unnoticed.
+TARGET_SUBS=$(printf '%s\n' "${TARGETS[@]}" | cut -d'|' -f3 | sort -u)
+TARGET_SUB_N=$(printf '%s\n' "$TARGET_SUBS" | grep -c . || true)
+if [ "$TARGET_SUB_N" -le 1 ]; then
+  echo "    subscription: $(printf '%s' "$TARGET_SUBS")${SUB:+ (filtered)}"
 else
-  echo "    subscription: $(az account show --query 'name' -o tsv 2>/dev/null) / $(az account show --query id -o tsv 2>/dev/null) (az DEFAULT — pass --subscription or set AZ_SUBSCRIPTION to override)"
+  echo "    subscription: !! targets span $TARGET_SUB_N subscriptions:"
+  printf '%s\n' "$TARGET_SUBS" | sed 's/^/                    /'
+  echo "                  Pass --subscription <id> to restrict, or --subscription-wide."
+fi
+if [ "$MODE_WAS" = "all" ] && [ -f "$OUT/targets.json" ]; then
+  echo "    manifest:   $OUT/targets.json ($(python3 -c "import json;print(len(json.load(open('$OUT/targets.json'))))" 2>/dev/null) app(s), last updated $(date -u -r "$OUT/targets.json" +%FT%TZ 2>/dev/null || echo unknown)) — re-run ./discover.sh if stale"
 fi
 echo "    state file: $STATE"
 echo

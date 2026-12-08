@@ -183,6 +183,22 @@ run, no `out/targets.json`, no `--rg`:
 - Combines with `--parallel`, `--dry-run`, `--force`, `--retry-failed` and resume.
 - Ineligible apps (Linux, Consumption) are excluded by the query itself.
 
+### Scope safety with `--all`
+
+`discover.sh` defaults to **all visible subscriptions**, so `out/targets.json`
+can span many of them. `--all` therefore applies `--subscription` /
+`SUBSCRIPTION_FILTER` as a **filter over the manifest**:
+
+```bash
+./instrument.sh --all --subscription <sub-id>            # only that subscription
+SUBSCRIPTION_FILTER="<id-a>,<id-b>" ./instrument.sh --all
+```
+
+If the selected targets span more than one subscription, the run prints a
+prominent warning listing them before doing anything, and the banner always
+reports the manifest's app count and age so a stale manifest can't slip through.
+Always `--dry-run` first to confirm the target count.
+
 ## ARM deployment names
 
 Azure caps deployment names at **64 characters**. The deployment name is derived
