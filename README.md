@@ -39,6 +39,12 @@ APP_NAME_FILTER='prod-*' RG_FILTER=my-rg ./discover.sh   # scoped discovery
 ./instrument.sh --all --retry-failed   # only re-attempt previously failed targets
 ./instrument.sh --all --parallel 4     # instrument 4 apps concurrently
 
+# 4b. SUBSCRIPTION-WIDE: discover + instrument everything in one subscription,
+#     no discover.sh step, no manifest, no --rg needed.
+./instrument.sh --subscription-wide --subscription <sub-id>
+./instrument.sh --subscription-wide --subscription <sub-id> --parallel 4
+RG_FILTER=rg1,rg2 ./instrument.sh --subscription-wide --subscription <sub-id>
+
 # 5. Deploy a sample workflow + drive load, then confirm in Dynatrace.
 ./drive_load.sh <app>                  # real workflow runs (or worker root load)
 ./verify.sh --all                      # ARM state + live Kudu /dynatrace/api/status
@@ -161,6 +167,29 @@ endpoint (`{scm}/dynatrace/api/status`) and only records **`succeeded`** once
 
 Tune the wait: `AGENT_WAIT_TRIES` (default 40) × `AGENT_WAIT_SLEEP` (default 15s)
 ≈ 10 minutes.
+
+## Subscription-level deployment
+
+Point the tool at an entire subscription and it discovers **and** instruments
+every eligible (Windows Standard) Logic App in it — no separate `discover.sh`
+run, no `out/targets.json`, no `--rg`:
+
+```bash
+./instrument.sh --subscription-wide --subscription <name|id>
+```
+
+- Discovery is **paginated**, so subscriptions with >100 Logic Apps are not truncated.
+- `APP_NAME_FILTER` and `RG_FILTER` still apply, to narrow within the subscription.
+- Combines with `--parallel`, `--dry-run`, `--force`, `--retry-failed` and resume.
+- Ineligible apps (Linux, Consumption) are excluded by the query itself.
+
+## ARM deployment names
+
+Azure caps deployment names at **64 characters**. The deployment name is derived
+as `dt-oneagent-<sanitized app name, 40 max>-<md5 of full name, 8>` (≤61 chars).
+It is **deterministic**, so re-running reuses the same deployment instead of
+accumulating new ones, and the hash is taken over the *full* name so apps sharing
+a 40-character prefix still get distinct deployments.
 
 ## Parallelism
 

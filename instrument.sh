@@ -17,6 +17,10 @@
 # SELECTION
 #   --all                      every eligible target in out/targets.json
 #   --name <app> [--rg <rg>]   one app
+#   --subscription-wide        discover + instrument EVERY eligible Logic App in
+#                              a whole subscription (no discover.sh step, no
+#                              manifest, no --rg). Requires --subscription.
+#                              Paginated, so fleets >100 apps are not truncated.
 #   --subscription <name|id>   subscription for --name (else from manifest/AZ_SUBSCRIPTION)
 #   Filters for --all (env): APP_NAME_FILTER (glob), RG_FILTER (comma list)
 #
@@ -67,6 +71,7 @@ while [ $# -gt 0 ]; do
     --force)        FORCE=1 ;;
     --retry-failed) RETRY_FAILED=1 ;;
     --parallel)     PARALLEL="${2:-1}"; shift ;;
+    --subscription-wide|--sub-wide) MODE="sub" ;;
     -h|--help)      grep '^#' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -144,6 +149,7 @@ fi
 
 # ---- persistent state (append-only; last line per app wins) -----------------
 touch "$STATE"
+short_hash(){ python3 -c "import hashlib,sys;print(hashlib.md5(sys.argv[1].encode()).hexdigest()[:8])" "$1"; }
 state_status(){ awk -F'\t' -v n="$1" '$1==n{s=$4} END{print s}' "$STATE" 2>/dev/null; }
 # Appends are serialized with flock so parallel workers can't interleave a line.
 state_set(){ # name rg sub status detail
@@ -152,9 +158,63 @@ state_set(){ # name rg sub status detail
   ( flock 8; printf '%s\n' "$line" >> "$STATE" ) 8>"$OUT/.state.lock"
 }
 
+# ---- subscription-wide discovery --------------------------------------------
+# Instrument every eligible Logic App in a whole subscription in one command,
+# with no separate discover.sh step and no manifest. Paginated (az graph returns
+# only 100 rows by default) and honors APP_NAME_FILTER / RG_FILTER.
+SUBWIDE_LIST="$OUT/.subwide.$$.lst"
+if [ "$MODE" = "sub" ]; then
+  [ -n "$SUB" ] || fail "--subscription-wide requires --subscription <name|id> (or AZ_SUBSCRIPTION in config.env)"
+  SUBWIDE_ID=$(az account show --subscription "$SUB" --query id -o tsv 2>/dev/null) \
+    || fail "cannot resolve subscription '$SUB'. 'az account list -o table' shows what you can access."
+  if ! az extension show --name resource-graph >/dev/null 2>&1; then
+    echo "==> installing az 'resource-graph' extension (one-time)" >&2
+    az extension add --name resource-graph --only-show-errors 2>/dev/null || true
+  fi
+  echo "==> subscription-wide discovery in $SUBWIDE_ID"
+  GRAPH_Q="Resources
+| where type =~ 'Microsoft.Web/sites' and kind contains 'workflowapp'
+| extend reserved = tobool(properties.reserved)
+| where reserved == false
+| project name, resourceGroup, subscriptionId
+| order by name asc"
+  : > "$SUBWIDE_LIST"; SKIP=""; PG=0
+  while :; do
+    PAGE_ARGS=(--subscriptions "$SUBWIDE_ID" --first 1000)
+    [ -n "$SKIP" ] && PAGE_ARGS+=(--skip-token "$SKIP")
+    RESP=$(az graph query -q "$GRAPH_Q" "${PAGE_ARGS[@]}" -o json) \
+      || fail "resource graph query failed (is the resource-graph extension installed?)"
+    SKIP=$(printf '%s' "$RESP" | python3 -c "
+import sys,json
+d=json.load(sys.stdin)
+with open('$SUBWIDE_LIST','a') as f:
+    for r in d.get('data',[]):
+        f.write('%s|%s|%s\n' % (r['name'], r['resourceGroup'], r['subscriptionId']))
+print(d.get('skip_token') or '')")
+    PG=$((PG+1)); [ -z "$SKIP" ] && break
+    echo "    ...page $PG fetched, continuing" >&2
+  done
+  echo "    found $(wc -l < "$SUBWIDE_LIST") eligible (Windows Standard) Logic App(s) before filters"
+fi
+
 # ---- build the work list ----------------------------------------------------
 declare -a TARGETS=()
-if [ "$MODE" = "all" ]; then
+if [ "$MODE" = "sub" ]; then
+  while IFS= read -r line; do TARGETS+=("$line"); done < <(python3 - "$SUBWIDE_LIST" "$APP_NAME_FILTER" "$RG_FILTER" <<'PY'
+import sys, fnmatch
+glob=sys.argv[2].strip(); rgs=[x.strip() for x in sys.argv[3].split(',') if x.strip()]
+for ln in open(sys.argv[1]):
+    ln=ln.strip()
+    if not ln: continue
+    n,rg,sub = ln.split('|')
+    if glob and not fnmatch.fnmatch(n, glob): continue
+    if rgs and rg not in rgs: continue
+    print(ln)
+PY
+)
+  rm -f "$SUBWIDE_LIST"
+  [ ${#TARGETS[@]} -gt 0 ] || fail "no eligible Logic Apps in subscription '$SUB' after filters"
+elif [ "$MODE" = "all" ]; then
   [ -f "$OUT/targets.json" ] || fail "no manifest — run ./discover.sh first"
   while IFS= read -r line; do TARGETS+=("$line"); done < <(python3 - "$OUT/targets.json" "$APP_NAME_FILTER" "$RG_FILTER" <<'PY'
 import json,sys,fnmatch
@@ -243,7 +303,7 @@ instrument_one(){
     echo "   [dry-run] would set DT_* app settings, ARM-deploy '$EXT_NAME', restart, verify"
     state_set "$name" "$rg" "$sub" "dry_run" ""; return; fi
 
-  echo "   [1/4] setting DT_* app settings"
+  echo "   [1/5] setting DT_* app settings"
   if ! az webapp config appsettings set "${sub_args[@]}" -g "$rg" -n "$name" --settings \
         DT_TENANT="$DT_TENANT" DT_API_TOKEN="$DT_API_TOKEN" \
         DT_SSL_MODE="$DT_SSL_MODE" DT_MONITORED_CLR="$DT_MONITORED_CLR" \
@@ -251,9 +311,16 @@ instrument_one(){
     echo "   !! app settings failed: $(tr '\n' ' ' <"$OUT/$name.appsettings.err")"
     state_set "$name" "$rg" "$sub" "appsettings_failed" ""; return; fi
 
-  echo "   [2/4] deploying site extension via ARM template"
+  # ARM deployment names are capped at 64 chars. Build a deterministic short
+  # name: fixed prefix + sanitized/truncated app name + md5 suffix for
+  # uniqueness (<=61 chars). Deterministic so re-runs reuse the same deployment.
+  local depname safe
+  safe=$(printf '%s' "$name" | tr -c 'a-zA-Z0-9_.()-' '-' | cut -c1-40)
+  depname="dt-oneagent-${safe}-$(short_hash "$name")"
+  echo "   [2/5] deploying site extension via ARM template"
+  echo "        deployment name: $depname (${#depname} chars)"
   if ! az deployment group create "${sub_args[@]}" \
-        --resource-group "$rg" --name "dynatrace-oneagent-siteextension-$name" \
+        --resource-group "$rg" --name "$depname" \
         --template-file "$TEMPLATE" --parameters logicAppName="$name" \
         --output json >"$OUT/$name.deployment.json" 2>"$OUT/$name.deployment.err"; then
     echo "   !! deployment failed: $(tr '\n' ' ' <"$OUT/$name.deployment.err" | head -c 400)"
