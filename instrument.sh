@@ -155,49 +155,70 @@ fi
 touch "$STATE"
 # ARM's top-level failure is generic ("At least one resource deployment
 # operation failed"). The actionable message lives in the deployment operations.
-deployment_cause(){ # rg depname sub
-  local _rg="$1" _dep="$2" _sub="$3" _a=() _f
+deployment_cause(){ # rg depname sub [errfile]
+  local _rg="$1" _dep="$2" _sub="$3" _err="${4:-}" _a=() _f
   [ -n "$_sub" ] && _a=(--subscription "$_sub")
   _f=$(mktemp "$OUT/.depops.XXXXXX.json" 2>/dev/null) || return
-  if ! az deployment operation group list "${_a[@]}" -g "$_rg" --name "$_dep" -o json >"$_f" 2>/dev/null; then
-    rm -f "$_f"; return
-  fi
-  # NOTE: quoted heredoc — never embed this in a double-quoted shell string,
-  # the shell mangles it and the parser silently returns nothing.
-  python3 - "$_f" <<'PY'
-import sys, json
-try:
-    d = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit()
+  # Source 1: per-resource deployment operations (richest when present).
+  az deployment operation group list "${_a[@]}" -g "$_rg" --name "$_dep" -o json >"$_f" 2>/dev/null || echo '[]' >"$_f"
+  # Source 2: the deployment's own error tree (populated when ops are empty).
+  local _f2; _f2=$(mktemp "$OUT/.deperr.XXXXXX.json" 2>/dev/null)
+  az deployment group show "${_a[@]}" -g "$_rg" --name "$_dep" --query properties.error -o json >"$_f2" 2>/dev/null || echo 'null' >"$_f2"
+  # Source 3: the raw CLI stderr, which holds the FULL message we truncate for display.
+  python3 - "$_f" "$_f2" "${_err:-/dev/null}" <<'PY'
+import sys, json, re
 msgs = []
 def walk(o, depth=0):
-    if depth > 12:
-        return
+    if depth > 12: return
     if isinstance(o, dict):
         m = o.get("message")
-        if isinstance(m, str) and m.strip():
-            msgs.append(m.strip())
-        for v in o.values():
-            walk(v, depth + 1)
+        if isinstance(m, str) and m.strip(): msgs.append(m.strip())
+        for v in o.values(): walk(v, depth + 1)
     elif isinstance(o, list):
-        for v in o:
-            walk(v, depth + 1)
+        for v in o: walk(v, depth + 1)
     elif isinstance(o, str):
         t = o.strip()
         if t.startswith("{"):
-            try:
-                walk(json.loads(t), depth + 1)
-            except Exception:
-                pass
-walk(d)
+            try: walk(json.loads(t), depth + 1)
+            except Exception: pass
+for path in sys.argv[1:]:
+    try: raw = open(path).read()
+    except Exception: continue
+    if not raw.strip(): continue
+    # stderr looks like: ERROR: {...}  — find the first JSON object in it
+    t = raw.strip()
+    if not t.startswith(("{", "[")):
+        i = t.find("{")
+        t = t[i:] if i >= 0 else ""
+    if not t: continue
+    try: walk(json.loads(t))
+    except Exception:
+        # not parseable: salvage a human-readable code/message if present
+        m = re.search(r'"(?:code|message)"\s*:\s*"([^"]{4,300})"', t)
+        if m: msgs.append(m.group(1))
 seen = []
 for m in msgs:
-    if m not in seen:
+    if m not in seen and m != "At least one resource deployment operation failed. Please list deployment operations for details. Please see https://aka.ms/arm-deployment-operations for usage details.":
         seen.append(m)
 print(" | ".join(seen)[:400])
 PY
-  rm -f "$_f"
+  rm -f "$_f" "$_f2"
+}
+
+# Wait for an in-flight ARM deployment (same name) to reach a terminal state.
+wait_for_deployment(){ # rg depname sub -> echoes final provisioningState
+  local _rg="$1" _dep="$2" _sub="$3" _a=() _st _i
+  [ -n "$_sub" ] && _a=(--subscription "$_sub")
+  for _i in $(seq 1 "${DEPLOY_ACTIVE_TRIES:-30}"); do
+    _st=$(az deployment group show "${_a[@]}" -g "$_rg" --name "$_dep" \
+            --query properties.provisioningState -o tsv 2>/dev/null || echo "")
+    case "$_st" in
+      Succeeded|Failed|Canceled) printf '%s' "$_st"; return 0 ;;
+      "") printf 'unknown'; return 0 ;;
+    esac
+    sleep "${DEPLOY_ACTIVE_SLEEP:-10}"
+  done
+  printf 'Running'
 }
 
 short_hash(){ python3 -c "import hashlib,sys;print(hashlib.md5(sys.argv[1].encode()).hexdigest()[:8])" "$1"; }
@@ -460,7 +481,7 @@ except Exception: print('? False ?')" 2>/dev/null)
       dep_ok=1; break
     fi
     dep_err=$(tr '\n' ' ' <"$OUT/$name.deployment.err" | head -c 250)
-    dep_cause=$(deployment_cause "$rg" "$depname" "$sub")
+    dep_cause=$(deployment_cause "$rg" "$depname" "$sub" "$OUT/$name.deployment.err")
     echo "   !! deployment failed (attempt $dep_try/$dep_max): $dep_err"
     if [ -n "$dep_cause" ]; then
       echo "      cause: $dep_cause"
@@ -471,6 +492,18 @@ except Exception: print('? False ?')" 2>/dev/null)
     [ "$dep_try" -ge "$dep_max" ] && break
     dep_wait=$(( 30 * dep_try ))   # 30s, 60s, ...
     case "$dep_cause$dep_err" in
+      # Class 0: our own prior attempt is STILL RUNNING server-side (deployment
+      # names are deterministic). Don't fight it — wait for it; it may succeed.
+      *DeploymentActive*|*"already running"*|*"is already in progress"*)
+        echo "      -> a deployment with this name is already running (usually a prior attempt"
+        echo "         whose gateway response timed out). Waiting for it to finish..."
+        local dep_final; dep_final=$(wait_for_deployment "$rg" "$depname" "$sub")
+        echo "         prior deployment ended: $dep_final"
+        if [ "$dep_final" = "Succeeded" ]; then
+          printf '{"properties":{"provisioningState":"Succeeded"}}' >"$OUT/$name.deployment.json"
+          dep_ok=1; break
+        fi
+        sleep 5 ;;
       # Class 1: SCM/ARM file-lock contention — a restart clears the lock.
       *UnauthorizedAccessException*|*"is denied"*|*Conflict*|*"another operation"*|*"in progress"*)
         echo "      -> SCM file-lock contention (common when apps share an App Service Plan)."
@@ -479,7 +512,7 @@ except Exception: print('? False ?')" 2>/dev/null)
         sleep "$dep_wait" ;;
       # Class 2: transient Azure service errors — Azure itself says retry.
       # Do NOT restart; a restart neither helps nor is free.
-      *InternalServerError*|*ServiceUnavailable*|*BadGateway*|*GatewayTimeout*|*TooManyRequests*|*"try again later"*|*"Please try again"*|*"temporarily unavailable"*|*"500"*)
+      *InternalServerError*|*ServiceUnavailable*|*BadGateway*|*GatewayTimeout*|*TooManyRequests*|*"try again later"*|*"Please try again"*|*"temporarily unavailable"*|*"gateway did not receive"*|*"did not receive a response"*|*"500"*)
         echo "      -> transient Azure service error; waiting ${dep_wait}s and retrying (no restart)..."
         sleep "$dep_wait" ;;
       *) break ;;

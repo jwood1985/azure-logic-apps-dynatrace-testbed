@@ -240,8 +240,10 @@ This makes re-runs safe against reality, not just against local bookkeeping.
 ## Diagnosing deployment failures
 
 ARM reports a generic *"At least one resource deployment operation failed"*. On
-failure the tool automatically reads the deployment **operations** and prints the
-real cause (and stores it in `state.tsv`), e.g.
+failure the tool digs for the real cause across three sources — the deployment
+**operations**, the deployment's own **error tree**, and the full CLI **stderr**
+(which holds the complete message the console truncates) — discards the generic
+boilerplate, and prints/stores what's left in `state.tsv`, e.g.
 `Access to the path C:\home\SiteExtensions\Dynatrace is denied
 (UnauthorizedAccessException)`.
 
@@ -250,8 +252,9 @@ backoff, and the handling depends on the class of failure:
 
 | Class | Examples | Handling |
 |---|---|---|
+| **Deployment already running** | `DeploymentActive` (usually a prior attempt whose gateway response timed out) | **wait** for it to finish; if it ends `Succeeded`, adopt it and skip re-deploying |
 | **SCM file-lock contention** | `UnauthorizedAccessException`, path denied, `Conflict`, "another operation in progress" | **restart** the app, wait, retry |
-| **Transient Azure service error** | `InternalServerError`, `ServiceUnavailable`, `BadGateway`, `GatewayTimeout`, `TooManyRequests`, "try again later" | wait and retry — **no restart** (a restart neither helps nor is free) |
+| **Transient Azure service error** | `InternalServerError`, `ServiceUnavailable`, `BadGateway`, `TooManyRequests`, "try again later", "gateway did not receive a response" | wait and retry — **no restart** (a restart neither helps nor is free) |
 | Anything else | template/permission/validation errors | fail immediately, no pointless retry |
 
 Lock contention usually means apps **sharing an App Service Plan** — if it
