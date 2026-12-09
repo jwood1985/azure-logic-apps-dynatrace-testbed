@@ -268,7 +268,7 @@ backoff, and the handling depends on the class of failure:
 |---|---|---|
 | **Deployment already running** | `DeploymentActive` (usually a prior attempt whose gateway response timed out) | **wait** for it to finish; if it ends `Succeeded`, adopt it and skip re-deploying |
 | **SCM file-lock contention** | `UnauthorizedAccessException`, path denied, `Conflict`, "another operation in progress" | **restart** the app, wait, retry |
-| **Transient Azure service error** | `InternalServerError`, `ServiceUnavailable`, `BadGateway`, `TooManyRequests`, "try again later", "gateway did not receive a response" | wait and retry — **no restart** (a restart neither helps nor is free) |
+| **Transient Azure service error** | `InternalServerError`, `ServiceUnavailable`, `BadGateway`, `TooManyRequests`, "try again later", "gateway did not receive a response" | **immediately** try the direct ARM resource PUT (see below); if that doesn't help, wait and retry — **no restart** |
 | Anything else | template/permission/validation errors | fail immediately, no pointless retry |
 
 Lock contention usually means apps **sharing an App Service Plan** — if it
@@ -277,9 +277,10 @@ their cause in `state.tsv`, so `--retry-failed` can re-attempt just those later.
 
 ### Fallback: direct ARM resource PUT
 
-When the retries are exhausted, the tool stops using the ARM **deployment
-engine** (`Microsoft.Resources/deployments`) and PUTs the extension resource
-directly:
+A `500` from the deployment engine is exactly the case this bypasses, so it is
+tried **on the first such failure** (not after ~90s of backoff), and again once
+the retries are exhausted. The tool stops using the ARM **deployment engine**
+(`Microsoft.Resources/deployments`) and PUTs the extension resource directly:
 
 ```
 PUT /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Web/sites/<app>/siteextensions/Dynatrace?api-version=2023-01-01
