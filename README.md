@@ -251,6 +251,26 @@ If it says **`(NOT a git clone)`** the script was copied out of the repo, so
 confusion. Run `./instrument.sh` from the clone. When reporting a problem,
 include that `version:` line.
 
+## Health gate (unhealthy apps are skipped, not retried)
+
+A site-extension install needs a healthy, running worker. On a **stopped**,
+**quota-exceeded** or otherwise unhealthy app the platform refuses the install
+and ARM reports it only as a generic *"unexpected InternalServerError"* — no
+amount of retrying or bypassing the deployment engine helps.
+
+This is why a single-app run can succeed while a subscription-wide sweep fails:
+you pick a healthy app by hand, but a sweep walks into every sick app in the
+estate. Those are now classified instead of burning retries:
+
+| Condition | Status | Behavior |
+|---|---|---|
+| `state != Running` (Stopped, etc.) | `skip_not_running` | skipped with an explanation; `--start-stopped` starts it and waits for `Running` first |
+| `usageState = Exceeded` (over quota) | `skip_quota_exceeded` | skipped — resolve the quota first |
+| `availabilityState != Normal` | — | warning only, the run continues |
+
+`--ignore-health` bypasses the gate entirely. The app's state is printed on
+every target line: `state=Running availability=Normal usage=Normal`.
+
 ## Diagnosing deployment failures
 
 ARM reports a generic *"At least one resource deployment operation failed"*. On
