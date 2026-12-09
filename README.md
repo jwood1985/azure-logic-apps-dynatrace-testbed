@@ -275,6 +275,29 @@ Lock contention usually means apps **sharing an App Service Plan** — if it
 persists, run that plan's apps with `--parallel 1`. Persistent failures keep
 their cause in `state.tsv`, so `--retry-failed` can re-attempt just those later.
 
+### Fallback: direct ARM resource PUT
+
+When the retries are exhausted, the tool stops using the ARM **deployment
+engine** (`Microsoft.Resources/deployments`) and PUTs the extension resource
+directly:
+
+```
+PUT /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.Web/sites/<app>/siteextensions/Dynatrace?api-version=2023-01-01
+```
+
+This matters because the deployment engine sometimes wraps a perfectly
+installable app in a generic, non-actionable
+*"There was an unexpected InternalServerError"*. The direct PUT either
+**succeeds** (the engine was the problem, not the app) or returns the **real**
+error — e.g. a SKU/network restriction — instead of a 500.
+
+If the PUT returns `provisioningState=Failed` (the install thread died
+server-side), the resource is DELETEd and PUT once more. A healthy extension is
+never deleted.
+
+Disable with `--no-arm-fallback` or `ARM_PUT_FALLBACK=0`. Apps recovered this
+way record `recovered-via-arm-put (engine said: ...)` in `state.tsv`.
+
 ## Parallelism
 
 ```bash
